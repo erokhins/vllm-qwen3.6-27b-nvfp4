@@ -11,6 +11,17 @@ PORT="${PORT:-8000}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-115000}"
 CONTAINER_NAME="qwen3.6-27b-nvfp4"
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
+# 16384 rather than 8192 so a ~10k-token prompt prefills in a single chunk instead of
+# splitting into 8192 + remainder. Measured on the GB10 at 10.4k context: prefill went
+# from 939 to 1077 tok/s (TTFT 11.09s -> 9.62s), decode unchanged. Raise further only
+# if prompts routinely exceed this; the win comes from not straddling a chunk boundary.
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
+# Kernel backend override, for experiments only; empty means vLLM's own auto-selection.
+# Do not set this to a native FP4 backend: this checkpoint quantizes MLP weights as
+# W4A16_NVFP4 (no activation scales) and attention as FP8, so there are no W4A4 layers.
+# LINEAR_BACKEND=flashinfer_b12x fails at startup with
+#   "no 'flashinfer_b12x' kernel exists for this layer type".
+LINEAR_BACKEND="${LINEAR_BACKEND:-}"
 # Pinned, not "nightly": the nightly build has a known regression producing degenerate
 # repeated-token output (e.g. "d d d d...") on consumer Blackwell (SM120, e.g. RTX 5090).
 # See https://huggingface.co/nvidia/Qwen3.6-27B-NVFP4/discussions/4 — confirmed fixed in v0.24.0.
@@ -35,7 +46,9 @@ ARGS=(
   # Prefill chunk size. On the GB10 with 128GB unified memory we have far more headroom
   # than the 32GB RTX 5090 the original script targeted. 8192 is safe here and avoids
   # the suboptimal-performance warning from vLLM.
-  --max-num-batched-tokens 8192
+  # Raising this lets a long prompt prefill in fewer, larger GEMMs; changing it
+  # invalidates the torch.compile cache, so the next start recompiles.
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
   # On unified memory systems the GPU can use most of system RAM. 0.85 leaves ~19GB
   # for the host OS and container overhead, giving the model ~108GB to work with.
   # Tune down if the host runs other memory-heavy workloads.
@@ -53,6 +66,10 @@ ARGS=(
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 if [ "$ENABLE_PREFIX_CACHING" = "1" ]; then
   ARGS+=(--enable-prefix-caching)
+fi
+
+if [ -n "$LINEAR_BACKEND" ]; then
+  ARGS+=(--linear-backend "$LINEAR_BACKEND")
 fi
 
 # Speculative decoding via MTP (Multi-Token Prediction).
