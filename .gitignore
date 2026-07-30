@@ -1,0 +1,13 @@
+# Secrets — .env holds HUGGING_FACE token
+.env
+
+# Model weights and build caches (~21GB)
+hf-cache/
+vllm-cache/
+triton-cache/
+
+# Server output
+serve.log
+
+__pycache__/
+*.pyc
