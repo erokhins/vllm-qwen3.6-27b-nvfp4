@@ -10,16 +10,16 @@ is time-to-first-token, which is the prompt-processing (prefill) wall clock, so
 Decode speed is measured only over the window *after* the first token, so prefill
 cost does not leak into the generation rate.
 
-Two things this depends on, both worth knowing before trusting the numbers:
+Every request is always uncached. serve.sh passes --enable-prefix-caching, so
+re-sending the same long prompt would hit the KV cache and report a fictitious
+prefill speed (measured locally: 1755 tok/s cached against 1070 tok/s for a real
+prefill of the same 4k context). Each prompt therefore opens with a unique
+timestamp, which changes the very first block and so invalidates every downstream
+prefix-cache block.
 
-  * Prefix caching. serve.sh passes --enable-prefix-caching, so re-sending the same
-    long prompt would hit the KV cache and report a fictitious prefill speed. Every
-    request here is prefixed with a unique nonce to force a real prefill. Pass
-    --allow-prefix-cache to measure the cached path on purpose.
-  * TTFT is an upper bound on prefill time — it also includes queueing, tokenization
-    and the first decode step. At small context sizes that overhead dominates, which
-    is why the sweep starts at 1k and goes up: the large-context numbers are the
-    honest measure of prefill throughput.
+Note that TTFT is an upper bound on prefill time — it also includes queueing,
+tokenization and the first decode step. At small context sizes that fixed overhead
+dominates, so large-context numbers are the more honest measure of prefill throughput.
 """
 import argparse
 import json
@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 
 DEFAULT_URL = "http://localhost:8000/v1/chat/completions"
 DEFAULT_MODEL = "nvidia/Qwen3.6-27B-NVFP4"
@@ -56,16 +57,27 @@ consequuntur magni dolores eos qui ratione voluptatem sequi nesciunt.
 """
 
 
-def stream_request(url, model, prompt, max_tokens, temperature, unique=True):
-    """Send one streaming request and time prefill and decode separately.
+def unique_header():
+    """A timestamp header that forces a real prefill.
+
+    Prefix-cache block hashes are computed left to right, so making the first block
+    unique invalidates every block after it. Microsecond precision would already be
+    enough for sequential runs; the short uuid keeps it unique regardless.
+    """
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+    return (
+        f"[UNIQUE TIMESTAMP: {ts} / {uuid.uuid4().hex[:8]}] "
+        "This line makes the prompt unique so it cannot be served from the prefix cache.\n\n"
+    )
+
+
+def stream_request(url, model, prompt, max_tokens, temperature, ignore_eos=False):
+    """Send one uncached streaming request, timing prefill and decode separately.
 
     Returns a dict with prefill_s/gen_s/total_s and the server's own token counts,
     or {"error": ...} on failure.
     """
-    if unique:
-        # A unique first block invalidates every downstream prefix-cache block,
-        # guaranteeing the prompt is actually prefilled rather than served from cache.
-        prompt = f"[nonce {uuid.uuid4()} {time.time_ns()}] {prompt}"
+    prompt = unique_header() + prompt
 
     body = {
         "model": model,
@@ -78,6 +90,10 @@ def stream_request(url, model, prompt, max_tokens, temperature, unique=True):
         "stream_options": {"include_usage": True},
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if ignore_eos:
+        # Generate exactly max_tokens instead of stopping at EOS, so the decode window
+        # is a fixed size rather than however long the model felt like answering for.
+        body["ignore_eos"] = True
     data = json.dumps(body).encode()
     req = urllib.request.Request(
         url,
@@ -156,12 +172,13 @@ def stream_request(url, model, prompt, max_tokens, temperature, unique=True):
 def calibrate_filler_tokens(url, model, temperature):
     """Measure tokens-per-FILLER-copy using the server's own tokenizer.
 
-    Probes two sizes and takes the slope, which cancels out the constant chat-template
-    overhead and avoids needing transformers installed just to size a prompt.
+    Probes two sizes and takes the slope, which cancels out the constant per-request
+    overhead (chat template plus the timestamp header) and avoids needing transformers
+    installed just to size a prompt.
     """
     small, large = 2, 10
-    a = stream_request(url, model, FILLER * small, 1, temperature, unique=False)
-    b = stream_request(url, model, FILLER * large, 1, temperature, unique=False)
+    a = stream_request(url, model, FILLER * small, 1, temperature)
+    b = stream_request(url, model, FILLER * large, 1, temperature)
     for r in (a, b):
         if "error" in r:
             print(f"  calibration failed ({r['error']}), falling back to 4 chars/token",
@@ -210,64 +227,56 @@ def print_table(title, rows):
     print()
 
 
-def bench_prefill(args, tokens_per_copy):
-    print("=== Prefill sweep ===")
-    print(f"  {args.runs} run(s) per size, max_tokens={args.prefill_tokens}, "
-          f"prefix cache {'allowed' if args.allow_prefix_cache else 'defeated per request'}")
+def bench(args, tokens_per_copy):
+    """Sweep context sizes, taking prefill and decode from the same request.
+
+    One streamed request yields both metrics — TTFT is the prefill, everything after
+    it is decode — so there is no need to benchmark them separately.
+    """
+    print("=== Benchmark ===")
+    print(f"  {args.runs} run(s) per context size, generating up to "
+          f"{args.gen_tokens} tokens, every request uncached")
     print()
 
     summary = []
     for target in args.context_sizes:
         context = build_context(target, tokens_per_copy)
-        tokps, secs, actual = [], [], None
+        # The instruction goes after the filler so the model has something to answer;
+        # only the leading timestamp needs to be unique.
+        prompt = (f"{context}\n\nIgnore the text above. Write a detailed technical essay "
+                  f"of about {args.gen_tokens // 2} words about kotlinx coroutines, "
+                  "structured concurrency, flow, channels and suspend functions.")
+
+        pre_tokps, ttfts, dec_tokps, actual = [], [], [], None
         for i in range(args.runs):
-            r = stream_request(
-                args.url, args.model, context, args.prefill_tokens,
-                args.temperature, unique=not args.allow_prefix_cache,
-            )
+            r = stream_request(args.url, args.model, prompt, args.gen_tokens,
+                               args.temperature, ignore_eos=not args.honor_eos)
             if "error" in r:
                 print(f"  ~{target:>6} tok  run {i}: ERROR {r['error']}", file=sys.stderr)
                 continue
-            rate = r["prompt_tokens"] / r["prefill_s"]
-            tokps.append(rate)
-            secs.append(r["prefill_s"])
             actual = r["prompt_tokens"]
-            print(f"  ~{target:>6} tok  run {i}: prompt_tokens={r['prompt_tokens']} "
-                  f"ttft={r['prefill_s']:.3f}s  prefill={rate:.0f} tok/s")
+            pre_rate = r["prompt_tokens"] / r["prefill_s"]
+            pre_tokps.append(pre_rate)
+            ttfts.append(r["prefill_s"])
+            line = (f"  ~{target:>6} tok  run {i}: in={r['prompt_tokens']} "
+                    f"out={r['completion_tokens']}  ttft={r['prefill_s']:.3f}s "
+                    f"prefill={pre_rate:.0f} tok/s")
+            if r["gen_s"] > 0 and r["gen_tokens"] > 0:
+                dec_rate = r["gen_tokens"] / r["gen_s"]
+                dec_tokps.append(dec_rate)
+                line += f"  gen={r['gen_s']:.2f}s decode={dec_rate:.1f} tok/s"
+            print(line)
         label = f"{actual or target} tok"
-        summary.append((label, stats(tokps), stats(secs)))
+        summary.append((label, stats(pre_tokps), stats(ttfts), stats(dec_tokps)))
         print()
 
     print_table("Prefill throughput (tok/s) by context size:",
-                [(lbl, st) for lbl, st, _ in summary])
+                [(l, s) for l, s, _, _ in summary])
     print_table("Prefill latency / TTFT (s) by context size:",
-                [(lbl, st) for lbl, _, st in summary])
+                [(l, s) for l, _, s, _ in summary])
+    print_table("Decode throughput (tok/s) by context size:",
+                [(l, s) for l, _, _, s in summary])
     return summary
-
-
-def bench_decode(args):
-    print("=== Decode benchmark ===")
-    print(f"  short prompt, max_tokens={args.decode_tokens}")
-    prompt = "Write a detailed technical essay about kotlinx coroutines, structured " \
-             "concurrency, flow, channels, and suspend functions, with code examples."
-    tokps = []
-    for i in range(args.runs):
-        r = stream_request(args.url, args.model, prompt, args.decode_tokens,
-                           args.temperature, unique=not args.allow_prefix_cache)
-        if "error" in r:
-            print(f"  run {i}: ERROR {r['error']}", file=sys.stderr)
-            continue
-        if r["gen_s"] <= 0 or r["gen_tokens"] <= 0:
-            print(f"  run {i}: too few tokens to measure decode", file=sys.stderr)
-            continue
-        rate = r["gen_tokens"] / r["gen_s"]
-        tokps.append(rate)
-        print(f"  run {i}: completion_tokens={r['completion_tokens']} "
-              f"ttft={r['prefill_s']:.3f}s gen={r['gen_s']:.2f}s  decode={rate:.1f} tok/s")
-    print()
-    st = stats(tokps)
-    print_table("Decode throughput (tok/s):", [("short prompt", st)])
-    return st
 
 
 def main():
@@ -278,19 +287,18 @@ def main():
     ap.add_argument("--runs", type=int, default=3, help="runs per context size")
     ap.add_argument("--context-sizes", default=DEFAULT_CONTEXT_SIZES,
                     help=f"comma-separated prompt token targets (default {DEFAULT_CONTEXT_SIZES})")
-    ap.add_argument("--prefill-tokens", type=int, default=8,
-                    help="max_tokens for prefill runs; keep small so decode stays negligible")
-    ap.add_argument("--decode-tokens", type=int, default=2048)
+    ap.add_argument("--gen-tokens", type=int, default=2000,
+                    help="max_tokens to generate per request (default 2000)")
     ap.add_argument("--temperature", type=float, default=0.6)
-    ap.add_argument("--allow-prefix-cache", action="store_true",
-                    help="do not add a per-request nonce, i.e. measure cached prefill")
-    ap.add_argument("--no-decode", action="store_true", help="prefill sweep only")
+    ap.add_argument("--honor-eos", action="store_true",
+                    help="stop at EOS instead of always generating --gen-tokens; "
+                         "output length then varies with whatever the model produces")
     args = ap.parse_args()
 
     args.context_sizes = [int(x) for x in args.context_sizes.split(",") if x.strip()]
 
     print("=== Warmup / calibration ===")
-    w = stream_request(args.url, args.model, "Say OK.", 8, args.temperature, unique=False)
+    w = stream_request(args.url, args.model, "Say OK.", 8, args.temperature)
     if "error" in w:
         print(f"endpoint not usable: {w['error']}", file=sys.stderr)
         return 1
@@ -298,18 +306,16 @@ def main():
     tokens_per_copy = calibrate_filler_tokens(args.url, args.model, args.temperature)
     print()
 
-    prefill = bench_prefill(args, tokens_per_copy)
-    decode = bench_decode(args) if not args.no_decode else None
+    summary = bench(args, tokens_per_copy)
 
     print("=" * 62)
     print("SUMMARY")
     print("=" * 62)
-    for label, st, lat in prefill:
-        if st:
-            print(f"  prefill {label:<14} {st['mean']:>9.0f} tok/s   "
-                  f"(ttft median {lat['median']:.3f}s)")
-    if decode:
-        print(f"  decode  {'':<14} {decode['mean']:>9.1f} tok/s")
+    for label, pre, ttft, dec in summary:
+        if pre:
+            print(f"  {label:<12} prefill {pre['mean']:>7.0f} tok/s  "
+                  f"(ttft median {ttft['median']:.3f}s)"
+                  + (f"   decode {dec['mean']:>6.1f} tok/s" if dec else ""))
     return 0
 
 
