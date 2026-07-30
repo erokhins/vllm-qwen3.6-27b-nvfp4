@@ -21,6 +21,10 @@ if [ "$W4A4" = "1" ]; then
   fi
 fi
 MODEL="${MODEL:-$DEFAULT_MODEL}"
+# Keep the API model id stable no matter where the weights are loaded from. Without
+# this, W4A4=1 would rename the model to its on-disk path and every client that
+# requests "nvidia/Qwen3.6-27B-NVFP4" would start getting 404s.
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-nvidia/Qwen3.6-27B-NVFP4}"
 PORT="${PORT:-8000}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-115000}"
 CONTAINER_NAME="qwen3.6-27b-nvfp4"
@@ -54,6 +58,7 @@ mkdir -p "$DIR/hf-cache" "$DIR/vllm-cache" "$DIR/triton-cache"
 
 ARGS=(
   "$MODEL"
+  --served-model-name "$SERVED_MODEL_NAME"
   --quantization modelopt
   --max-model-len "$MAX_MODEL_LEN"
   --reasoning-parser qwen3
