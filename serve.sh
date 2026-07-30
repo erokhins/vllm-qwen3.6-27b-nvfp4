@@ -6,7 +6,21 @@ set -euo pipefail
 # nvidia-smi reports memory as [N/A] since GPU and CPU share the 128GB pool.
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODEL="nvidia/Qwen3.6-27B-NVFP4"
+# W4A4=1 serves the patched view of the checkpoint that runs the MLP layers with
+# 4-bit activations as well as 4-bit weights, which nearly doubles prefill
+# (939 -> 1870 tok/s at 10.4k context). Create it with ./make-w4a4-config.py, which
+# also documents the accuracy caveat. W4A4=0 serves the checkpoint as shipped.
+W4A4="${W4A4:-1}"
+DEFAULT_MODEL="nvidia/Qwen3.6-27B-NVFP4"
+if [ "$W4A4" = "1" ]; then
+  if [ -f "$DIR/hf-cache/local-w4a4/config.json" ]; then
+    DEFAULT_MODEL="/root/.cache/huggingface/local-w4a4"
+  else
+    echo "W4A4=1 but hf-cache/local-w4a4 is missing; run ./make-w4a4-config.py." >&2
+    echo "Falling back to the stock W4A16 checkpoint." >&2
+  fi
+fi
+MODEL="${MODEL:-$DEFAULT_MODEL}"
 PORT="${PORT:-8000}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-115000}"
 CONTAINER_NAME="qwen3.6-27b-nvfp4"
@@ -16,11 +30,12 @@ NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
 # from 939 to 1077 tok/s (TTFT 11.09s -> 9.62s), decode unchanged. Raise further only
 # if prompts routinely exceed this; the win comes from not straddling a chunk boundary.
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
-# Kernel backend override, for experiments only; empty means vLLM's own auto-selection.
-# Do not set this to a native FP4 backend: this checkpoint quantizes MLP weights as
-# W4A16_NVFP4 (no activation scales) and attention as FP8, so there are no W4A4 layers.
-# LINEAR_BACKEND=flashinfer_b12x fails at startup with
-#   "no 'flashinfer_b12x' kernel exists for this layer type".
+# Kernel backend override, for experiments only; empty means vLLM's own auto-selection,
+# which picks FlashInferCutlassNvFp4LinearKernel (a native FP4 GEMM) for the W4A4 layers
+# on this GPU. Leave it empty: --linear-backend is global, and no single backend covers
+# all three layer types in this checkpoint, so forcing one fails at startup with
+#   "no '<backend>' kernel exists for this layer type"
+# (flashinfer_b12x, for instance, has no counterpart for the FP8 attention layers).
 LINEAR_BACKEND="${LINEAR_BACKEND:-}"
 # Pinned, not "nightly": the nightly build has a known regression producing degenerate
 # repeated-token output (e.g. "d d d d...") on consumer Blackwell (SM120, e.g. RTX 5090).
