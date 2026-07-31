@@ -26,7 +26,7 @@ MODEL="${MODEL:-$DEFAULT_MODEL}"
 # requests "nvidia/Qwen3.6-27B-NVFP4" would start getting 404s.
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-nvidia/Qwen3.6-27B-NVFP4}"
 PORT="${PORT:-8000}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-115000}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-150000}"
 CONTAINER_NAME="qwen3.6-27b-nvfp4"
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
 # 16384 rather than 8192 so a ~10k-token prompt prefills in a single chunk instead of
