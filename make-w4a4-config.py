@@ -83,7 +83,13 @@ def main():
             patched += 1
     if not patched:
         sys.exit("patched nothing -- checkpoint layout changed, inspect config.json")
-    json.dump(cfg, open(os.path.join(out, "config.json"), "w"), indent=1)
+    # indent=4 and the trailing newline match the vendor's own formatting, so
+    # diffing this file against the shipped config.json shows the 192 changed
+    # quant_algo lines and nothing else. At indent=1 every line moved and the
+    # diff was the whole file.
+    with open(os.path.join(out, "config.json"), "w") as fh:
+        json.dump(cfg, fh, indent=4)
+        fh.write("\n")
 
     print(f"revision   {rev}")
     print(f"patched    {patched} MLP layers W4A16_NVFP4 -> NVFP4")
