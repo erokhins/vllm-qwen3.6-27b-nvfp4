@@ -16,17 +16,24 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 #         recorded 1870 is NOT confirmed -- that number is from 2026-07-09 at a
 #         different MAX_MODEL_LEN, with no same-day w4a4 re-run to compare against.
 #         Build with ./make-fp8-mlp.py.
-#   stock the checkpoint as shipped: 4-bit weights, BF16 math via Marlin.
-# Both non-stock views document their accuracy caveats in their build scripts.
+#   w4a16 the shipped algorithm, but served from a local directory like the two
+#         above instead of by hub repo id. Same weights and same config bytes as
+#         stock, so `w4a16` vs `stock` isolates the packaging and `w4a16` vs
+#         `w4a4`/`fp8` isolates the algorithm. Build with ./make-w4a16-config.py.
+#   stock the checkpoint as shipped, by hub repo id: 4-bit weights, BF16 math via Marlin.
+# The two non-stock algorithms document their accuracy caveats in their build scripts.
 MLP_QUANT="${MLP_QUANT:-w4a4}"
 # Back-compat with the older boolean, which this flag replaces.
 if [ "${W4A4:-}" = "0" ]; then MLP_QUANT="stock"; fi
 DEFAULT_MODEL="nvidia/Qwen3.6-27B-NVFP4"
 case "$MLP_QUANT" in
   stock) ;;
-  w4a4|fp8)
-    [ "$MLP_QUANT" = "w4a4" ] && VIEW="local-w4a4" || VIEW="local-fp8-mlp"
-    [ "$MLP_QUANT" = "w4a4" ] && BUILDER="./make-w4a4-config.py" || BUILDER="./make-fp8-mlp.py"
+  w4a4|fp8|w4a16)
+    case "$MLP_QUANT" in
+      w4a4)  VIEW="local-w4a4";    BUILDER="./make-w4a4-config.py" ;;
+      fp8)   VIEW="local-fp8-mlp"; BUILDER="./make-fp8-mlp.py" ;;
+      w4a16) VIEW="local-w4a16";   BUILDER="./make-w4a16-config.py" ;;
+    esac
     if [ -f "$DIR/hf-cache/$VIEW/config.json" ]; then
       DEFAULT_MODEL="/root/.cache/huggingface/$VIEW"
     else
@@ -35,7 +42,7 @@ case "$MLP_QUANT" in
     fi
     ;;
   *)
-    echo "unknown MLP_QUANT=$MLP_QUANT (want w4a4, fp8 or stock)" >&2
+    echo "unknown MLP_QUANT=$MLP_QUANT (want w4a4, fp8, w4a16 or stock)" >&2
     exit 1
     ;;
 esac

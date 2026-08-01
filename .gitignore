@@ -7,8 +7,7 @@ vllm-cache/
 triton-cache/
 
 # Server output
-serve.log
-serve-fp8.log
+serve*.log
 
 # Benchmark and conversion output
 bench-*.txt
