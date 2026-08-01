@@ -8,6 +8,11 @@ triton-cache/
 
 # Server output
 serve.log
+serve-fp8.log
+
+# Benchmark and conversion output
+bench-*.txt
+*-convert.log
 
 __pycache__/
 *.pyc

@@ -6,24 +6,43 @@ set -euo pipefail
 # nvidia-smi reports memory as [N/A] since GPU and CPU share the 128GB pool.
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# W4A4=1 serves the patched view of the checkpoint that runs the MLP layers with
-# 4-bit activations as well as 4-bit weights, which nearly doubles prefill
-# (939 -> 1870 tok/s at 10.4k context). Create it with ./make-w4a4-config.py, which
-# also documents the accuracy caveat. W4A4=0 serves the checkpoint as shipped.
-W4A4="${W4A4:-1}"
+# How the 192 MLP projections run. The 208 attention projections are FP8 W8A8 and
+# lm_head is W4A16 in every case; only the MLPs change.
+#   w4a4  4-bit weights, 4-bit activations, native FP4 GEMM. Nearly doubles prefill
+#         over stock (939 -> 1870 tok/s at 10.4k). Build with ./make-w4a4-config.py.
+#   fp8   requantized to FP8 W8A8, which doubles the MLP weight bytes. Measured
+#         2012 tok/s prefill and 20.0 tok/s decode at 10.4k. Decode is down as
+#         expected (memory-bound, twice the bytes); the prefill edge over w4a4's
+#         recorded 1870 is NOT confirmed -- that number is from 2026-07-09 at a
+#         different MAX_MODEL_LEN, with no same-day w4a4 re-run to compare against.
+#         Build with ./make-fp8-mlp.py.
+#   stock the checkpoint as shipped: 4-bit weights, BF16 math via Marlin.
+# Both non-stock views document their accuracy caveats in their build scripts.
+MLP_QUANT="${MLP_QUANT:-w4a4}"
+# Back-compat with the older boolean, which this flag replaces.
+if [ "${W4A4:-}" = "0" ]; then MLP_QUANT="stock"; fi
 DEFAULT_MODEL="nvidia/Qwen3.6-27B-NVFP4"
-if [ "$W4A4" = "1" ]; then
-  if [ -f "$DIR/hf-cache/local-w4a4/config.json" ]; then
-    DEFAULT_MODEL="/root/.cache/huggingface/local-w4a4"
-  else
-    echo "W4A4=1 but hf-cache/local-w4a4 is missing; run ./make-w4a4-config.py." >&2
-    echo "Falling back to the stock W4A16 checkpoint." >&2
-  fi
-fi
+case "$MLP_QUANT" in
+  stock) ;;
+  w4a4|fp8)
+    [ "$MLP_QUANT" = "w4a4" ] && VIEW="local-w4a4" || VIEW="local-fp8-mlp"
+    [ "$MLP_QUANT" = "w4a4" ] && BUILDER="./make-w4a4-config.py" || BUILDER="./make-fp8-mlp.py"
+    if [ -f "$DIR/hf-cache/$VIEW/config.json" ]; then
+      DEFAULT_MODEL="/root/.cache/huggingface/$VIEW"
+    else
+      echo "MLP_QUANT=$MLP_QUANT but hf-cache/$VIEW is missing; run $BUILDER." >&2
+      echo "Falling back to the stock W4A16 checkpoint." >&2
+    fi
+    ;;
+  *)
+    echo "unknown MLP_QUANT=$MLP_QUANT (want w4a4, fp8 or stock)" >&2
+    exit 1
+    ;;
+esac
 MODEL="${MODEL:-$DEFAULT_MODEL}"
 # Keep the API model id stable no matter where the weights are loaded from. Without
-# this, W4A4=1 would rename the model to its on-disk path and every client that
-# requests "nvidia/Qwen3.6-27B-NVFP4" would start getting 404s.
+# this, any non-stock MLP_QUANT would rename the model to its on-disk path and every
+# client that requests "nvidia/Qwen3.6-27B-NVFP4" would start getting 404s.
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-nvidia/Qwen3.6-27B-NVFP4}"
 PORT="${PORT:-8000}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-150000}"
