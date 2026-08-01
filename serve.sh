@@ -52,7 +52,10 @@ MODEL="${MODEL:-$DEFAULT_MODEL}"
 # client that requests "nvidia/Qwen3.6-27B-NVFP4" would start getting 404s.
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-nvidia/Qwen3.6-27B-NVFP4}"
 PORT="${PORT:-8000}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-150000}"
+# 250000 of the model's native 262144 max_position_embeddings, so no RoPE scaling is
+# involved. Costs nothing until a request is actually that long: KV cache is allocated
+# per block, and this only raises the ceiling on how many blocks one sequence may take.
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-250000}"
 CONTAINER_NAME="qwen3.6-27b-nvfp4"
 NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
 # 16384 rather than 8192 so a ~10k-token prompt prefills in a single chunk instead of
@@ -60,6 +63,20 @@ NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
 # from 939 to 1077 tok/s (TTFT 11.09s -> 9.62s), decode unchanged. Raise further only
 # if prompts routinely exceed this; the win comes from not straddling a chunk boundary.
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
+# On unified memory the GPU allocates out of the same 128GB the host OS is using, so
+# this is not a spare-VRAM knob -- whatever vLLM reserves, the host cannot have. 0.85
+# was too aggressive: it left the box with 3.3GB available and 5.1GB pushed to swap.
+#
+# Sizing, measured at 0.85 on the 121.7GiB the kernel reports:
+#   KV cache      41.8 KiB/token (64 layers, fp8_e4m3 KV)
+#   non-KV        26.9 GiB (20.8 weights + ~6.1 activations and cudagraphs)
+#   KV allocated  76.6 GiB = 1.92M tokens
+# 1.92M tokens is ~7.7 full-length sequences when --max-num-seqs is 4, so most of that
+# was never reachable. At 0.70 the KV cache is 58.3 GiB = 1.46M tokens = 5.9 sequences
+# of 250k, still comfortably above the 1.00M-token worst case, and hands ~18GB back to
+# the host. Spare KV is not wasted -- prefix caching uses it -- but not at the cost of
+# swapping the desktop out.
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.70}"
 # Kernel backend override, for experiments only; empty means vLLM's own auto-selection,
 # which picks FlashInferCutlassNvFp4LinearKernel (a native FP4 GEMM) for the W4A4 layers
 # on this GPU. Leave it empty: --linear-backend is global, and no single backend covers
@@ -95,10 +112,7 @@ ARGS=(
   # Raising this lets a long prompt prefill in fewer, larger GEMMs; changing it
   # invalidates the torch.compile cache, so the next start recompiles.
   --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
-  # On unified memory systems the GPU can use most of system RAM. 0.85 leaves ~19GB
-  # for the host OS and container overhead, giving the model ~108GB to work with.
-  # Tune down if the host runs other memory-heavy workloads.
-  --gpu-memory-utilization 0.85
+  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
   --enable-auto-tool-choice
   --tool-call-parser qwen3_xml
   --override-generation-config '{"temperature": 0.6}'
